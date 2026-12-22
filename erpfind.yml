@@ -1,0 +1,462 @@
+name: Crea APK ERPFind
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/erpfind.yml'
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      # Stessa firma tra una build e l'altra, così aggiorni senza perdere i preferiti
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: erpfind-keystore-v1
+
+      - name: Genera il progetto
+        run: |
+          mkdir -p app/src/main/java/it/erpfind app/src/main/assets app/src/main/res/drawable
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'ERPFind'
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'it.erpfind'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'it.erpfind'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="ERPFind" android:icon="@drawable/ic"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:screenOrientation="portrait"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/drawable/ic.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#D50000" android:pathData="M0,0h108v108h-108z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M22,88V46h18V20h28v26h18v42H60V72H48v16z"/>
+          </vector>
+          EOF
+
+          cat > app/src/main/java/it/erpfind/MainActivity.java <<'EOF'
+          package it.erpfind;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.Arrays;
+          import java.util.List;
+          import org.json.JSONObject;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+              private final List<String> HOSTS = Arrays.asList(
+                  "nominatim.openstreetmap.org", "overpass-api.de",
+                  "overpass.private.coffee", "commons.wikimedia.org");
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().setStatusBarColor(Color.rgb(170, 0, 0));
+                  web = new WebView(this);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.addJavascriptInterface(new Bridge(), "Native");
+                  setContentView(web);
+                  web.loadUrl("file:///android_asset/index.html");
+              }
+
+              @Override
+              public void onBackPressed() {
+                  web.evaluateJavascript("back()", r -> { if (!"true".equals(r)) finish(); });
+              }
+
+              class Bridge {
+                  @JavascriptInterface
+                  public void get(final int id, final String url, final String body) {
+                      new Thread(() -> {
+                          String out = null;
+                          try {
+                              URL u = new URL(url);
+                              if (!"https".equals(u.getProtocol()) || !HOSTS.contains(u.getHost()))
+                                  throw new SecurityException();
+                              HttpURLConnection c = (HttpURLConnection) u.openConnection();
+                              c.setConnectTimeout(20000);
+                              c.setReadTimeout(90000);
+                              c.setRequestProperty("User-Agent", "ERPFind/1.0 (app Android personale)");
+                              c.setRequestProperty("Accept-Language", "it");
+                              if (body.length() > 0) {
+                                  c.setDoOutput(true);
+                                  c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+                                  try (OutputStream os = c.getOutputStream()) { os.write(body.getBytes("UTF-8")); }
+                              }
+                              if (c.getResponseCode() == 200) {
+                                  try (InputStream in = c.getInputStream()) {
+                                      ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                                      byte[] buf = new byte[8192];
+                                      int n;
+                                      while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                                      out = bo.toString("UTF-8");
+                                  }
+                              }
+                          } catch (Exception ignored) { }
+                          final String js = "reply(" + id + "," + (out == null ? "null" : JSONObject.quote(out)) + ")";
+                          runOnUiThread(() -> web.evaluateJavascript(js, null));
+                      }).start();
+                  }
+
+                  @JavascriptInterface
+                  public void open(String url) {
+                      if (!url.startsWith("https://") && !url.startsWith("geo:")) return;
+                      try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); }
+                      catch (Exception ignored) { }
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/assets/index.html <<'EOF'
+          <!doctype html>
+          <html lang="it">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+          <style>
+          *{box-sizing:border-box;margin:0;padding:0;font-family:Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
+          body{background:#fff;color:#222}
+          header{position:sticky;top:0;z-index:2;background:#d50000;color:#fff;display:flex;align-items:center;padding:14px 16px;box-shadow:0 3px 8px #0006}
+          header h1{flex:1;font-size:30px;font-weight:900}
+          button{background:none;border:0;color:inherit;font-size:16px}
+          header button{width:46px;height:40px;font-size:30px}
+          .box{margin:16px 12px;background:#d50000;color:#fff;box-shadow:0 2px 12px #0007;padding:12px}
+          .top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+          .top h2{font-size:19px}.top span{font-size:14px;text-align:right}
+          .car{display:flex;align-items:center;margin:8px -6px}
+          .car button{font-size:28px;padding:10px 2px}
+          .pic{flex:1;aspect-ratio:2/1;background:#eee center/cover;color:#777;display:flex;align-items:center;justify-content:center;text-align:center;font-size:14px;min-width:0}
+          .info{display:flex;align-items:center;gap:8px}
+          .info div{flex:1;min-width:0;overflow-wrap:anywhere}
+          .info small{display:block;font-size:13px;margin-top:2px}
+          .star{font-size:34px}
+          .fav{display:flex;align-items:center;gap:18px;width:calc(100% - 24px);text-align:left;padding:14px 24px}
+          .fav b{display:block;font-size:24px}.fav i{font-size:14px}
+          .page{position:fixed;inset:0;background:#fff;z-index:3;overflow:auto;display:none}
+          .page header .x{font-size:26px}.page header h1{font-size:21px}
+          .row{display:flex;align-items:center;border-bottom:1px solid #ddd;padding:12px 16px;gap:8px}
+          .row .t{flex:1;min-width:0;overflow-wrap:anywhere}.row small{display:block;color:#666}
+          .row button{font-size:22px;padding:4px 8px;color:#d50000}
+          input{width:calc(100% - 24px);margin:12px;padding:12px;font-size:17px;border:2px solid #d50000}
+          .btn{display:block;width:calc(100% - 24px);margin:10px 12px;padding:13px;background:#d50000;color:#fff;font-weight:700}
+          .tabs{display:flex}.tabs button{flex:1;padding:13px;border-bottom:3px solid #eee}
+          .tabs button.on{border-color:#d50000;color:#d50000;font-weight:700}
+          .msg{padding:16px;color:#555;line-height:1.4}
+          </style>
+          </head>
+          <body>
+          <header><h1>ERPFind</h1><button onclick="searchPage()">&#9906;</button><button onclick="menu()">&#9776;</button></header>
+          <div class="box">
+            <div class="top"><h2>I migliori di oggi</h2><span><b>La tua città:</b> <span id="city"></span></span></div>
+            <div class="car">
+              <button onclick="move(-1)">&#9664;</button>
+              <div class="pic" id="pic"></div>
+              <button onclick="move(1)">&#9654;</button>
+            </div>
+            <div class="info">
+              <div onclick="details()"><b id="name"></b><small id="src"></small></div>
+              <button class="star" id="star" onclick="toggleStar()">&#9734;</button>
+            </div>
+          </div>
+          <button class="box fav" onclick="favPage('vie')"><span class="star">&#9733;</span><span><b>I tuoi Preferiti</b><i>Città - Quartieri - Vie</i></span></button>
+          <div class="page" id="page"></div>
+
+          <script>
+          const $=id=>document.getElementById(id);
+          const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))||d}catch(e){return d}};
+          const save=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
+          let city=load('city',null), houses=[], idx=0, status='';
+          let fav=load('fav',{citta:[],quartieri:[],vie:[]});
+
+          // rete (passa dal codice Java)
+          const wait={}; let seq=0;
+          function get(url,body){return new Promise((ok,ko)=>{const id=++seq;wait[id]={ok,ko};Native.get(id,url,body||'')})}
+          function reply(id,t){const w=wait[id];delete wait[id];if(!w)return;
+            try{if(t===null)throw 0;w.ok(JSON.parse(t))}catch(e){w.ko(e)}}
+
+          function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e}
+          function btn(text,fn,cls){const b=el('button',cls,text);b.onclick=fn;return b}
+
+          function page(title,canClose){
+            const p=$('page');p.textContent='';p.style.display='block';p.dataset.lock=canClose===false?'1':'';
+            const h=el('header');if(canClose!==false)h.append(btn('\u2190',close,'x'));
+            h.append(el('h1','',title));p.append(h);
+            const body=el('div');p.append(body);return body;
+          }
+          function close(){$('page').style.display='none';render()}
+          function back(){const p=$('page');if(p.style.display==='block'&&!p.dataset.lock){close();return true}return false}
+
+          // ---- scelta città ----
+          function cityPage(){
+            const b=page('Scegli la tua città',!!city);
+            const i=el('input');i.placeholder='Es. Sassari';
+            const out=el('div');
+            const go=async()=>{
+              const q=i.value.trim();if(!q)return;
+              out.textContent='';out.append(el('div','msg','Cerco...'));
+              try{
+                const r=await get('https://nominatim.openstreetmap.org/search?format=json&countrycodes=it&featureType=settlement&limit=8&q='+encodeURIComponent(q));
+                out.textContent='';
+                if(!r.length)out.append(el('div','msg','Nessuna città trovata.'));
+                r.forEach(c=>{
+                  const row=el('div','row'),t=el('div','t',c.name||q);
+                  t.append(el('small','',c.display_name));row.append(t);
+                  row.onclick=()=>setCity({name:c.name||q,type:c.osm_type,id:c.osm_id,lat:+c.lat,lon:+c.lon});
+                  out.append(row);
+                });
+              }catch(e){out.textContent='';out.append(el('div','msg','Errore di rete. Controlla la connessione e riprova.'))}
+            };
+            i.onkeydown=e=>{if(e.key==='Enter'){i.blur();go()}};
+            b.append(i,btn('Cerca',go,'btn'),out);
+          }
+          function setCity(c){city=c;save('city',c);$('page').style.display='none';findHouses()}
+
+          // ---- ricerca case popolari ----
+          async function findHouses(force){
+            const c=city,key='h_'+c.type+c.id;
+            const cache=load(key,null);
+            idx=0;houses=[];
+            if(cache&&!force&&Date.now()-cache.time<7*864e5){houses=daily(cache.list);status='';render();return}
+            status='Cerco le case popolari...';render();
+            let scope,pre='';
+            if(c.type==='relation'||c.type==='way'){
+              const area=(c.type==='relation'?3600000000:2400000000)+c.id;
+              pre='area(id:'+area+')->.a;';scope='(area.a)';
+            }else scope='(around:6000,'+c.lat+','+c.lon+')';
+            const names='case popolari|alloggi popolari|case? comunali|edilizia (residenziale )?(pubblica|popolare)|quartiere popolare|I\\.?A\\.?C\\.?P|INA.?Casa|(^| )(ALER|ATER|PEEP)( |$)';
+            const ops='^(ALER|ATER|ACER|IACP|ARCA|ARTE|ITEA|AREA)( |$)|[Ee]dilizia [Rr]esidenziale|[Cc]ase [Pp]opolari';
+            const q='[out:json][timeout:60];'+pre+'('+
+              'nwr["residential"="social_housing"]'+scope+';'+
+              'nwr["social_facility"="social_housing"]'+scope+';'+
+              'nwr["building"]["social_housing"="yes"]'+scope+';'+
+              'nwr["name"~"'+names.replace(/\\/g,'\\\\')+'",i]["highway"!="bus_stop"]["public_transport"!~"."]'+scope+';'+
+              'nwr["building"]["operator"~"'+ops+'"]'+scope+';'+
+              ');out center tags 150;';
+            let data=null;
+            for(const s of ['https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter']){
+              try{data=await get(s,'data='+encodeURIComponent(q));break}catch(e){}
+            }
+            if(c!==city)return;
+            if(!data){houses=cache?daily(cache.list):[];status=houses.length?'':'Ricerca non riuscita. Riprova dal menu.';render();return}
+            const list=[],seen=new Set();
+            data.elements.forEach(e=>{
+              const t=e.tags||{},lat=e.lat||(e.center&&e.center.lat),lon=e.lon||(e.center&&e.center.lon);
+              if(!lat)return;
+              const h={id:e.type+'/'+e.id,lat,lon,label:t.name||'',via:t['addr:street']||(t.highway?t.name:'')||'',quartiere:t['addr:suburb']||''};
+              const k=(h.label||h.via||h.id)+Math.round(lat*1000)+','+Math.round(lon*1000);
+              if(!seen.has(k)){seen.add(k);list.push(h)}
+            });
+            save(key,{time:Date.now(),list});
+            houses=daily(list);
+            status=list.length?'':'Nessuna casa popolare segnalata sulle mappe per questa città. Prova la ricerca \u2315 o aggiungi le vie nei Preferiti.';
+            render();
+          }
+          // ordine che cambia ogni giorno, prima quelle con un nome
+          function daily(list){
+            const d=new Date().toDateString();
+            const hash=s=>[...s+d].reduce((a,ch)=>(a*31+ch.charCodeAt(0))|0,7);
+            return [...list].sort((a,b)=>(!!b.label-!!a.label)||hash(a.id)-hash(b.id));
+          }
+
+          // ---- scheda principale ----
+          function title(h){
+            const parts=[h.via||h.label||'Edificio segnalato'];
+            if(h.quartiere)parts.push(h.quartiere);
+            return parts.join(', ')+' - '+city.name;
+          }
+          function render(){
+            if(!city)return;
+            $('city').textContent=city.name;
+            const h=houses[idx],pic=$('pic');
+            pic.style.backgroundImage='';pic.textContent='';$('star').style.visibility=h?'visible':'hidden';
+            if(!h){$('name').textContent=status;$('src').textContent='';return}
+            $('name').textContent=title(h);
+            $('src').textContent='Fonte: openstreetmap.org';
+            $('star').textContent=isFav(h)?'\u2605':'\u2606';
+            if(h.photo){pic.style.backgroundImage='url("'+h.photo.url+'")';$('src').textContent='Mappa: openstreetmap.org \u2022 Foto dei dintorni: Wikimedia Commons'+(h.photo.by?' ('+h.photo.by+')':'')}
+            else pic.textContent=h.photo===null?'Nessuna foto disponibile. Tocca il nome per vederla sulla mappa.':'Carico la foto...';
+            enrich(h);
+          }
+          let chain=Promise.resolve();
+          function enrich(h){
+            if(h.busy)return;h.busy=true;
+            if(!h.via||!h.quartiere){
+              chain=chain.then(async()=>{
+                try{
+                  const r=await get('https://nominatim.openstreetmap.org/reverse?format=json&zoom=17&lat='+h.lat+'&lon='+h.lon);
+                  const a=r.address||{};
+                  h.via=h.via||a.road||'';h.quartiere=h.quartiere||a.suburb||a.neighbourhood||a.quarter||'';
+                  if(houses[idx]===h)render();
+                }catch(e){}
+                await new Promise(ok=>setTimeout(ok,1100));
+              });
+            }
+            get('https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=geosearch&ggsnamespace=6&ggsradius=150&ggslimit=10&ggscoord='+h.lat+'%7C'+h.lon+'&prop=imageinfo&iiprop=url%7Cmime%7Cextmetadata&iiurlwidth=800')
+              .then(r=>{
+                const p=Object.values((r.query||{}).pages||{}).map(x=>x.imageinfo[0]).find(x=>x.mime==='image/jpeg');
+                h.photo=p?{url:p.thumburl,page:p.descriptionurl,by:((p.extmetadata||{}).Artist||{value:''}).value.replace(/<[^>]*>/g,'').slice(0,40)}:null;
+              })
+              .catch(()=>{h.photo=null})
+              .then(()=>{if(houses[idx]===h)render()});
+          }
+          function move(d){if(!houses.length)return;idx=(idx+d+houses.length)%houses.length;render()}
+          const mapUrl=q=>'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(q);
+          function details(){
+            const h=houses[idx];if(!h)return;
+            const b=page('Dettagli');
+            b.append(el('div','msg',title(h)));
+            b.append(btn('Apri su Google Maps',()=>Native.open(mapUrl(h.lat+','+h.lon)),'btn'));
+            b.append(btn('Fonte su OpenStreetMap',()=>Native.open('https://www.openstreetmap.org/'+h.id),'btn'));
+            if(h.photo)b.append(btn('Pagina della foto',()=>Native.open(h.photo.page),'btn'));
+          }
+
+          // ---- preferiti ----
+          const isFav=h=>fav.vie.some(f=>f.id===h.id);
+          function addFav(type,item){
+            if(!fav[type].some(f=>f.name.toLowerCase()===item.name.toLowerCase()&&f.city===item.city))fav[type].push(item);
+            save('fav',fav);
+          }
+          function toggleStar(){
+            const h=houses[idx];if(!h)return;
+            if(isFav(h))fav.vie=fav.vie.filter(f=>f.id!==h.id);
+            else fav.vie.push({id:h.id,name:h.via||h.label||'Edificio segnalato',note:h.quartiere,city:city.name,lat:h.lat,lon:h.lon});
+            save('fav',fav);render();
+          }
+          function favPage(type){
+            const b=page('I tuoi Preferiti'),tabs=el('div','tabs');
+            [['citta','Città'],['quartieri','Quartieri'],['vie','Vie']].forEach(([k,n])=>tabs.append(btn(n,()=>favPage(k),k===type?'on':'')));
+            b.append(tabs,btn('+ Aggiungi',()=>editFav(type,-1),'btn'));
+            if(type==='citta')b.append(btn('+ Aggiungi '+city.name,()=>{addFav('citta',{name:city.name,city:city.name,data:city});favPage(type)},'btn'));
+            if(!fav[type].length)b.append(el('div','msg','Ancora niente qui.'));
+            fav[type].forEach((f,i)=>{
+              const row=el('div','row'),t=el('div','t',f.name);
+              t.append(el('small','',[f.note,type==='citta'?'':f.city].filter(Boolean).join(' - ')));
+              t.onclick=()=>{
+                if(type==='citta'&&f.data)setCity(f.data);
+                else Native.open(mapUrl(f.lat?f.lat+','+f.lon:f.name+', '+f.city));
+              };
+              row.append(t,btn('\u270E',()=>editFav(type,i)),btn('\u2716',()=>{
+                if(confirm('Eliminare "'+f.name+'"?')){fav[type].splice(i,1);save('fav',fav);favPage(type)}}));
+              b.append(row);
+            });
+          }
+          function editFav(type,i){
+            const f=i<0?{name:'',city:city.name,note:''}:fav[type][i];
+            const b=page(i<0?'Nuovo preferito':'Modifica preferito');
+            const field=(v,ph)=>{const x=el('input');x.value=v||'';x.placeholder=ph;b.append(x);return x};
+            const n=field(f.name,type==='citta'?'Nome città':type==='vie'?'Via':'Quartiere');
+            const c=type==='citta'?null:field(f.city,'Città');
+            const o=field(f.note,'Note');
+            b.append(btn('Salva',()=>{
+              const name=n.value.trim();if(!name)return;
+              const cn=c?c.value.trim():name;
+              const item={...f,name,city:cn,note:o.value.trim()};
+              if(name!==f.name||cn!==f.city){delete item.lat;delete item.lon;delete item.data}
+              if(i<0)addFav(type,item);else{fav[type][i]=item;save('fav',fav)}
+              favPage(type);
+            },'btn'));
+          }
+
+          // ---- ricerca e menu ----
+          function searchPage(){
+            if(!city)return;
+            const b=page('Cerca a '+city.name),i=el('input'),out=el('div');
+            i.placeholder='Via o quartiere';
+            const show=()=>{
+              out.textContent='';
+              const q=i.value.toLowerCase();
+              houses.forEach((h,n)=>{
+                if(!title(h).toLowerCase().includes(q))return;
+                const row=el('div','row');row.append(el('div','t',title(h)));
+                row.onclick=()=>{idx=n;close()};out.append(row);
+              });
+              if(!out.children.length)out.append(el('div','msg','Nessun risultato nell\'elenco. Prova sul web.'));
+            };
+            i.oninput=show;
+            b.append(i,btn('Cerca sul web',()=>Native.open('https://www.google.com/search?q='+encodeURIComponent('case popolari '+i.value+' '+city.name)),'btn'),out);
+            show();
+          }
+          function menu(){
+            if(!city)return;
+            const b=page('Menu');
+            b.append(btn('Modifica la tua città',cityPage,'btn'));
+            b.append(btn('Modifica i Preferiti',()=>favPage('vie'),'btn'));
+            b.append(btn('Aggiorna le case popolari',()=>{close();findHouses(true)},'btn'));
+            b.append(el('div','msg','I dati vengono da OpenStreetMap: l\'elenco può essere incompleto o contenere errori. Le foto mostrano i dintorni del punto.'));
+          }
+
+          if(city)findHouses();else cityPage();
+          </script>
+          </body>
+          </html>
+          EOF
+
+      - name: Compila
+        run: gradle :app:assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ERPFind-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
